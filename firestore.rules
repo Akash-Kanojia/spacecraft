@@ -1,0 +1,439 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This prototype security rules file assumes the following Firestore
+// (Standard / Native edition) data structures for the Spacecraft POC app.
+//
+// Note: Server-side Next.js API routes use the Firebase Admin SDK
+// (`firebase-admin`), which bypasses these rules. Client rules remain
+// strict to protect direct client SDK access.
+//
+// Auth Model:
+//   - Supports Firebase Authentication with Anonymous sign-in and
+//     Google sign-in (`request.auth != null`).
+//   - Ownership is keyed by `ownerUid` (Firebase Auth UID).
+//
+// Collection: projects/{projectId}
+// Document ID: projectId (e.g., `sc-<uuid-prefix>`, 1..128 chars)
+// Required Fields:
+//   - id: string (immutable, must equal `projectId`, 1..128 chars)
+//   - ownerUid: string (immutable, must equal `request.auth.uid` on create, 1..128 chars)
+//   - title: string (required, 1..200 chars)
+//   - serviceCategory: string (required, enum: 'carpentry' | 'cabinetry' | 'flooring' | 'painting' | 'lighting')
+//   - status: string (required, enum: 'draft' | 'designing' | 'previewed' | 'briefed' | 'matched' | 'awaiting_carpenter' | 'booked';
+//                     client create restricted to 'draft' | 'designing'; client update restricted to
+//                     unchanged status or 'draft' <-> 'designing')
+//   - roomPhotoUrl: string (required, 1..2048 chars, https:// URL or /samples/<file> path;
+//                           blocks inline data: URIs, http://, traversal, and localhost/private IP literals)
+//   - createdAt: timestamp | ISO 8601 UTC string (immutable; timestamp preferred and checked with isRecent on create)
+//   - updatedAt: timestamp | ISO 8601 UTC string (timestamp preferred and checked with isRecent; monotonic when timestamp)
+// Optional Client-Editable Fields:
+//   - roomPhotoMimeType: string (optional, enum: 'image/jpeg' | 'image/png' | 'image/webp')
+//   - initialPrompt: string (optional, 0..4000 chars)
+//   - location: map (optional, exact keys: { area: string(1..100), city: string(1..100),
+//                                          lat: number(-90..90), lng: number(-180..180) })
+//   - matchMode: string (optional, enum: 'quick' | 'compare')
+//   - selectedOptionId: string (optional, 1..128 chars, disallowed on client create)
+// Optional Server-Managed Fields (disallowed or empty-only on client create; immutable on client update):
+//   - lastInteractionId: string (optional, <= 200 chars)
+//   - selectedOption: map (optional, <= 10 keys)
+//   - latestPreviewUrl: string (optional, valid roomPhotoUrl format, <= 2048 chars)
+//   - previewHistory: list (optional, <= 50 items; empty on client create)
+//   - messages: list (optional, <= 200 items; empty on client create)
+//   - decisions: map (optional, keys subset of ['upload_triage', 'preview_qc', 'brief_readiness']; empty on client create)
+//   - brief: map (optional, <= 20 keys)
+//   - quotes: list (optional, <= 20 items; empty on client create)
+//   - acceptedQuoteId: string (optional, <= 128 chars)
+//   - bookingRef: string (optional, <= 64 chars)
+//   - mapsDiscovery: map (optional, keys subset of ['summary', 'workshops', 'searchedAt'])
+//   - researchReport: map (optional, keys subset of ['status', 'interactionId', 'markdown', 'error', 'startedAt', 'completedAt'])
+//
+// Subcollection: projects/{projectId}/messages/{messageId}
+// Document ID: messageId (1..128 chars)
+// Access: Read and create allowed only for the existing parent project's owner.
+//         Updates and deletes are denied from clients (append-only audit trail).
+// Fields (on client create):
+//   - id: string (required, must equal `messageId`, 1..128 chars)
+//   - role: string (required, must be 'user' on client create; 'assistant' written via Admin SDK)
+//   - content: string (required, 1..4000 chars)
+//   - createdAt: timestamp | ISO 8601 UTC string (required; timestamp checked with isRecent)
+//   - source: string (optional, enum: 'text' | 'transcribe_live' | 'voice_live')
+//
+// Subcollection: projects/{projectId}/quotes/{quoteId}
+// Document ID: quoteId
+// Access: Read-only for the existing parent project's owner.
+//         All client writes strictly denied (managed via Admin SDK server routes).
+//
+// Collection: professionals/{proId}
+// Document ID: proId (e.g., `pro-indiranagar-oak`)
+// Access: Readable by any authenticated user for catalog browsing.
+//         All client writes strictly denied (managed via Admin SDK / seed script).
+// Assumed Contents: Non-PII catalog fields only (name, studioName, serviceCategories,
+//   specialties, location area/city/lat/lng, rating, reviewCount, completedJobs,
+//   priceTier, availabilityStatus, earliestStartDays, responseTimeHrs,
+//   avgRateMultiplier, portfolioSummary, yearsExperience, badge).
+//   Do NOT store emails, phone numbers, or private street addresses here.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is from an authenticated Firebase user
+    // (supports both anonymous and Google sign-in providers).
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user matches a specific UID.
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the authenticated user owns the existing document via `ownerUid`.
+    function isDocOwner() {
+      return isAuthenticated() &&
+             resource.data.ownerUid == request.auth.uid;
+    }
+
+    // Verify `ownerUid` is bound to the authenticated caller on create.
+    function uidUnchanged() {
+      return isAuthenticated() &&
+             ('ownerUid' in request.resource.data) &&
+             request.resource.data.ownerUid == request.auth.uid;
+    }
+
+    // Ensure `ownerUid` cannot be reassigned on update.
+    function uidNotModified() {
+      return ('ownerUid' in request.resource.data) &&
+             request.resource.data.ownerUid == resource.data.ownerUid;
+    }
+
+    // Check that the authenticated user owns the existing parent project document.
+    // Checking `exists()` blocks orphaned subcollection reads and writes.
+    function isProjectOwner(projectId) {
+      return isAuthenticated() &&
+             exists(/databases/$(database)/documents/projects/$(projectId)) &&
+             get(/databases/$(database)/documents/projects/$(projectId)).data.ownerUid == request.auth.uid;
+    }
+
+    // Validate required keys exist on a map.
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Validate a map contains only allowed keys (blocks schema pollution).
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Validate that specified fields did not change on update.
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate a non-empty or bounded string field on a map.
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validate a list type and maximum size bound.
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    // Validate a number (int or float) within inclusive bounds.
+    function isNumberInRange(val, minVal, maxVal) {
+      return (val is int || val is float) && val >= minVal && val <= maxVal;
+    }
+
+    // Validate a Firestore timestamp is within the past 5 minutes and not in the future.
+    function isRecent(timeVal) {
+      return timeVal is timestamp &&
+             timeVal > request.time - duration.value(5, 'm') &&
+             timeVal <= request.time;
+    }
+
+    // Validate an ISO 8601 UTC string (compatibility with existing app TS models).
+    // NOTE: Regex checks format only, not calendar logic (e.g., Feb 31st).
+    // Prefer Firestore `timestamp` (serverTimestamp) for new client writes.
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+             dateStr.size() >= 20 &&
+             dateStr.size() <= 30 &&
+             dateStr.matches("^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])T([01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(\\.\\d{1,6})?Z$");
+    }
+
+    // Accept either a Firestore timestamp or a bounded ISO 8601 UTC string.
+    function isValidTimestampOrIso(val) {
+      return (val is timestamp) || isValidDateString(val);
+    }
+
+    // Enforce recency when a timestamp is supplied on create.
+    function isValidTimestampOrIsoOnCreate(val) {
+      return (val is timestamp && isRecent(val)) || isValidDateString(val);
+    }
+
+    // Validate room/preview photo URLs:
+    //   - Allows HTTPS URLs (bounded <= 2048 chars, no whitespace, blocks localhost
+    //     and RFC1918/link-local IPv4 literals as defense-in-depth).
+    //   - Allows bundled sample room paths under `/samples/<filename>` (no `..`).
+    //   - Rejects inline `data:` URIs, `http://`, and `javascript:` URLs.
+    function isValidRoomPhotoUrl(url) {
+      return isValidString(url, 1, 2048) &&
+             (
+               (
+                 url.matches("^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?(/[^\\s]*)?$") &&
+                 !url.matches("^https://([lL][oO][cC][aA][lL][hH][oO][sS][tT]|0\\.[0-9.]+|10\\.[0-9.]+|127\\.[0-9.]+|169\\.254\\.[0-9.]+|192\\.168\\.[0-9.]+|172\\.(1[6-9]|2[0-9]|3[0-1])\\.[0-9.]+)(:[0-9]+)?(/.*)?$")
+               ) ||
+               (
+                 url.matches("^/samples/[a-zA-Z0-9._-]+$") &&
+                 !url.matches(".*\\.\\..*")
+               )
+             );
+    }
+
+    // Validate location sub-map.
+    function isValidLocation(loc) {
+      return loc is map &&
+             hasRequiredFields(loc, ['area', 'city', 'lat', 'lng']) &&
+             hasOnlyAllowedFields(loc, ['area', 'city', 'lat', 'lng']) &&
+             isValidString(loc.area, 1, 100) &&
+             isValidString(loc.city, 1, 100) &&
+             isNumberInRange(loc.lat, -90, 90) &&
+             isNumberInRange(loc.lng, -180, 180);
+    }
+
+    // ===============================================================
+    // Domain Validators (called in both create and update rules)
+    // ===============================================================
+
+    function isValidServiceCategory(category) {
+      return category is string &&
+             category in ['carpentry', 'cabinetry', 'flooring', 'painting', 'lighting'];
+    }
+
+    function isValidProjectStatus(status) {
+      return status is string &&
+             status in ['draft', 'designing', 'previewed', 'briefed', 'matched', 'awaiting_carpenter', 'booked'];
+    }
+
+    // Validate the full Project document shape and size bounds.
+    function isValidProject(data, projectId) {
+      let requiredFields = [
+        'id',
+        'ownerUid',
+        'title',
+        'serviceCategory',
+        'status',
+        'roomPhotoUrl',
+        'createdAt',
+        'updatedAt'
+      ];
+      let allowedFields = [
+        'id',
+        'ownerUid',
+        'title',
+        'serviceCategory',
+        'status',
+        'roomPhotoUrl',
+        'roomPhotoMimeType',
+        'initialPrompt',
+        'location',
+        'lastInteractionId',
+        'selectedOptionId',
+        'selectedOption',
+        'latestPreviewUrl',
+        'previewHistory',
+        'messages',
+        'decisions',
+        'brief',
+        'matchMode',
+        'quotes',
+        'acceptedQuoteId',
+        'bookingRef',
+        'mapsDiscovery',
+        'researchReport',
+        'createdAt',
+        'updatedAt'
+      ];
+
+      return hasRequiredFields(data, requiredFields) &&
+             hasOnlyAllowedFields(data, allowedFields) &&
+             isValidString(data.id, 1, 128) &&
+             data.id == projectId &&
+             isValidString(data.ownerUid, 1, 128) &&
+             isValidString(data.title, 1, 200) &&
+             isValidServiceCategory(data.serviceCategory) &&
+             isValidProjectStatus(data.status) &&
+             isValidRoomPhotoUrl(data.roomPhotoUrl) &&
+             isValidTimestampOrIso(data.createdAt) &&
+             isValidTimestampOrIso(data.updatedAt) &&
+             // Optional client-editable fields
+             (!('roomPhotoMimeType' in data) || (data.roomPhotoMimeType is string && data.roomPhotoMimeType in ['image/jpeg', 'image/png', 'image/webp'])) &&
+             (!('initialPrompt' in data) || isValidString(data.initialPrompt, 0, 4000)) &&
+             (!('location' in data) || isValidLocation(data.location)) &&
+             (!('matchMode' in data) || (data.matchMode is string && data.matchMode in ['quick', 'compare'])) &&
+             (!('selectedOptionId' in data) || isValidString(data.selectedOptionId, 1, 128)) &&
+             // Optional server-managed fields (top-level type & size bounds; locked on create/update)
+             (!('lastInteractionId' in data) || isValidString(data.lastInteractionId, 1, 200)) &&
+             (!('selectedOption' in data) || (data.selectedOption is map && data.selectedOption.keys().size() <= 10)) &&
+             (!('latestPreviewUrl' in data) || isValidRoomPhotoUrl(data.latestPreviewUrl)) &&
+             (!('previewHistory' in data) || isValidList(data.previewHistory, 50)) &&
+             (!('messages' in data) || isValidList(data.messages, 200)) &&
+             (!('decisions' in data) || (data.decisions is map && data.decisions.keys().hasOnly(['upload_triage', 'preview_qc', 'brief_readiness']))) &&
+             (!('brief' in data) || (data.brief is map && data.brief.keys().size() <= 20)) &&
+             (!('quotes' in data) || isValidList(data.quotes, 20)) &&
+             (!('acceptedQuoteId' in data) || isValidString(data.acceptedQuoteId, 1, 128)) &&
+             (!('bookingRef' in data) || isValidString(data.bookingRef, 1, 64)) &&
+             (!('mapsDiscovery' in data) || (data.mapsDiscovery is map && hasOnlyAllowedFields(data.mapsDiscovery, ['summary', 'workshops', 'searchedAt']))) &&
+             (!('researchReport' in data) || (data.researchReport is map && hasOnlyAllowedFields(data.researchReport, ['status', 'interactionId', 'markdown', 'error', 'startedAt', 'completedAt'])));
+    }
+
+    // Prevent clients from pre-populating server-managed workflow fields on create.
+    function hasCleanServerFieldsOnCreate(data) {
+      return !('lastInteractionId' in data) &&
+             !('selectedOption' in data) &&
+             !('selectedOptionId' in data) &&
+             !('latestPreviewUrl' in data) &&
+             !('brief' in data) &&
+             !('acceptedQuoteId' in data) &&
+             !('bookingRef' in data) &&
+             !('mapsDiscovery' in data) &&
+             !('researchReport' in data) &&
+             (!('previewHistory' in data) || data.previewHistory.size() == 0) &&
+             (!('messages' in data) || data.messages.size() == 0) &&
+             (!('quotes' in data) || data.quotes.size() == 0) &&
+             (!('decisions' in data) || data.decisions.keys().size() == 0);
+    }
+
+    // Enforce consistent, recent timestamps on project creation.
+    function hasValidTimestampsOnCreate(data) {
+      return (
+               data.createdAt is timestamp &&
+               data.updatedAt is timestamp &&
+               isRecent(data.createdAt) &&
+               isRecent(data.updatedAt) &&
+               data.updatedAt >= data.createdAt
+             ) ||
+             (
+               isValidDateString(data.createdAt) &&
+               isValidDateString(data.updatedAt)
+             );
+    }
+
+    // Enforce valid `updatedAt` progression on client update.
+    function hasValidUpdatedAtOnUpdate() {
+      let nextUpdatedAt = request.resource.data.updatedAt;
+      let prevUpdatedAt = resource.data.updatedAt;
+      return (
+               nextUpdatedAt is timestamp &&
+               isRecent(nextUpdatedAt) &&
+               (!(prevUpdatedAt is timestamp) || nextUpdatedAt >= prevUpdatedAt)
+             ) ||
+             (
+               isValidDateString(nextUpdatedAt) &&
+               (prevUpdatedAt is string)
+             );
+    }
+
+    // Prevent clients from jumping into server-gated workflow states ('previewed',
+    // 'briefed', 'matched', 'awaiting_carpenter', 'booked'). Unchanged status allows editing metadata at any stage.
+    function hasValidClientStatusTransition() {
+      let prev = resource.data.status;
+      let next = request.resource.data.status;
+      return next == prev ||
+             (prev == 'draft' && next == 'designing') ||
+             (prev == 'designing' && next == 'draft');
+    }
+
+    // Validate client-created messages in `projects/{projectId}/messages/{messageId}`.
+    // Restricts client writes to `role == 'user'` and prevents spoofing assistant payloads.
+    function isValidClientMessage(data, messageId) {
+      return hasRequiredFields(data, ['id', 'role', 'content', 'createdAt']) &&
+             hasOnlyAllowedFields(data, ['id', 'role', 'content', 'createdAt', 'source']) &&
+             isValidString(data.id, 1, 128) &&
+             data.id == messageId &&
+             data.role == 'user' &&
+             isValidString(data.content, 1, 4000) &&
+             isValidTimestampOrIsoOnCreate(data.createdAt) &&
+             (!('source' in data) || (data.source is string && data.source in ['text', 'transcribe_live', 'voice_live']));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Projects: strictly scoped to the owning Firebase Auth user (`ownerUid`).
+    match /projects/{projectId} {
+      // Single-doc gets and list queries filtered by `where('ownerUid', '==', auth.uid)`.
+      allow read: if isDocOwner();
+
+      allow create: if uidUnchanged() &&
+                       isValidProject(request.resource.data, projectId) &&
+                       request.resource.data.status in ['draft', 'designing'] &&
+                       hasCleanServerFieldsOnCreate(request.resource.data) &&
+                       hasValidTimestampsOnCreate(request.resource.data);
+
+      allow update: if isDocOwner() &&
+                       uidNotModified() &&
+                       isValidProject(request.resource.data, projectId) &&
+                       areImmutableFieldsUnchanged([
+                         'id',
+                         'ownerUid',
+                         'createdAt',
+                         'lastInteractionId',
+                         'selectedOption',
+                         'latestPreviewUrl',
+                         'previewHistory',
+                         'messages',
+                         'decisions',
+                         'brief',
+                         'quotes',
+                         'acceptedQuoteId',
+                         'bookingRef',
+                         'mapsDiscovery',
+                         'researchReport'
+                       ]) &&
+                       hasValidClientStatusTransition() &&
+                       hasValidUpdatedAtOnUpdate();
+
+      allow delete: if isDocOwner();
+
+      // Optional subcollection: project chat messages.
+      // Owner can read and append user messages; assistant messages & edits via Admin SDK.
+      match /messages/{messageId} {
+        allow read: if isProjectOwner(projectId);
+        allow create: if isProjectOwner(projectId) &&
+                         isValidClientMessage(request.resource.data, messageId);
+        allow update, delete: if false;
+      }
+
+      // Optional subcollection: matched pro quotes.
+      // Owner read-only; all writes exclusively via Admin SDK server routes.
+      match /quotes/{quoteId} {
+        allow read: if isProjectOwner(projectId);
+        allow create, update, delete: if false;
+      }
+    }
+
+    // Professionals catalog: non-PII studio listings readable by authenticated users.
+    // All writes denied from clients; managed exclusively via Admin SDK / seed script.
+    match /professionals/{proId} {
+      allow read: if isAuthenticated();
+      allow write: if false;
+    }
+
+    // Default deny all other collections and paths.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
