@@ -113,5 +113,5 @@ Spacecraft isn't just a homeowner demo—it includes a live **Carpenter Portal**
 ## 8. Project Links
 
 - **Live Demo (Google Cloud Run):** `[Insert your deployed Cloud Run URL here]`
-- **Demo Video:** [spacecraft_demo.mp4](./spacecraft_demo.mp4)
+- **Demo Video:** `[Insert your YouTube / Loom demo link here]`
 - **Source Code:** `[Insert your GitHub repository URL here]`
